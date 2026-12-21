@@ -1,0 +1,676 @@
+name: Apex Formula APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Configure Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Detect build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          test -d "$SDK"
+
+          echo "Available Android platforms:"
+          ls "$SDK/platforms"
+
+          echo "Available build tools:"
+          ls "$SDK/build-tools"
+
+          PLATFORM="$(find "$SDK/platforms" -maxdepth 1 -type d -name 'android-[0-9]*' | grep -E '/android-[0-9]+$' | sort -V | tail -n 1)"
+
+          TOOLS="$(find "$SDK/build-tools" -maxdepth 1 -type d | grep -E '/[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+
+          test -f "$PLATFORM/android.jar"
+          test -x "$TOOLS/aapt2"
+          test -x "$TOOLS/d8"
+          test -x "$TOOLS/zipalign"
+          test -x "$TOOLS/apksigner"
+
+          echo "ANDROID_JAR=$PLATFORM/android.jar" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$TOOLS" >> "$GITHUB_ENV"
+
+          echo "Platform: $PLATFORM"
+          echo "Tools: $TOOLS"
+
+          java -version
+          javac -version
+
+      - name: Create project folders
+        run: |
+          mkdir -p game/src/com/apexformula/racing
+          mkdir -p game/res/values
+          mkdir -p game/res/drawable
+          mkdir -p build/classes
+          mkdir -p build/dex
+          mkdir -p output
+
+      - name: Create Android Manifest
+        run: |
+          cat > game/AndroidManifest.xml <<'MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.apexformula.racing"
+              android:versionCode="1"
+              android:versionName="0.2.0">
+
+              <uses-sdk
+                  android:minSdkVersion="23"
+                  android:targetSdkVersion="34"/>
+
+              <uses-feature
+                  android:glEsVersion="0x00010001"
+                  android:required="true"/>
+
+              <application
+                  android:allowBackup="false"
+                  android:hardwareAccelerated="true"
+                  android:label="@string/app_name"
+                  android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+
+                  </activity>
+
+              </application>
+
+          </manifest>
+          MANIFEST
+
+      - name: Create application resources
+        run: |
+          cat > game/res/values/strings.xml <<'STRINGS'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">APEX FORMULA</string>
+          </resources>
+          STRINGS
+
+          cat > game/res/drawable/icon.xml <<'ICON'
+          <vector
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+
+              <path
+                  android:fillColor="#101421"
+                  android:pathData="M0,0 L108,0 L108,108 L0,108 Z"/>
+
+              <path
+                  android:fillColor="#FF173D"
+                  android:pathData="M8,85 L46,19 L63,19 L100,85 L78,85 L54,40 L31,85 Z"/>
+
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M36,65 L71,65 L78,76 L29,76 Z"/>
+
+          </vector>
+          ICON
+
+      - name: Generate complete game
+        shell: bash
+        run: |
+          cat > game/src/com/apexformula/racing/MainActivity.java <<'JAVA'
+          package com.apexformula.racing;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Context;
+          import android.view.View;
+          import android.view.MotionEvent;
+          import android.view.WindowManager;
+          import android.widget.FrameLayout;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Color;
+          import android.graphics.RectF;
+          import android.graphics.Typeface;
+          import android.opengl.GLSurfaceView;
+          import android.opengl.GLU;
+
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.FloatBuffer;
+          import java.util.Random;
+          import java.util.Locale;
+
+          import javax.microedition.khronos.egl.EGLConfig;
+          import javax.microedition.khronos.opengles.GL10;
+
+          public class MainActivity extends Activity {
+
+              GLSurfaceView surface;
+              Game game;
+              InterfaceView ui;
+
+              @Override
+              public void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                  );
+
+                  fullscreen();
+
+                  game = new Game();
+
+                  surface = new GLSurfaceView(this);
+                  surface.setEGLContextClientVersion(1);
+                  surface.setEGLConfigChooser(8,8,8,8,16,0);
+                  surface.setRenderer(game);
+
+                  ui = new InterfaceView(this,game);
+
+                  FrameLayout root = new FrameLayout(this);
+
+                  root.addView(surface);
+                  root.addView(ui);
+
+                  setContentView(root);
+              }
+
+              void fullscreen() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_FULLSCREEN |
+                      View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                      View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                      View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                      View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                  );
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if(focus) fullscreen();
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  game.clearInput();
+                  if(game.mode==1) game.mode=2;
+                  surface.onPause();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  surface.onResume();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  game.clearInput();
+
+                  if(game.mode==0) {
+                      finish();
+                  } else {
+                      game.mode=0;
+                  }
+              }
+
+              static class Car {
+                  float distance;
+                  float speed;
+                  float lane;
+                  float maximum;
+                  int color;
+              }
+
+              static class Point {
+                  float x,z;
+                  float dx,dz;
+                  float rx,rz;
+              }
+
+              static class Game implements GLSurfaceView.Renderer {
+
+                  static final int COUNT=20;
+                  static final int SEGMENTS=480;
+
+                  static final String[] TRACKS={
+                      "SOUTHERN BAY",
+                      "DESERT CROWN",
+                      "ALPINE RING"
+                  };
+
+                  static final String[] TEAMS={
+                      "APEX RACING",
+                      "VELOCITY",
+                      "SILVER MOTORSPORT",
+                      "HORIZON GP",
+                      "NOVA RACING",
+                      "TITAN GP",
+                      "EMERALD",
+                      "PHANTOM",
+                      "ARCTIC",
+                      "SAKURA"
+                  };
+
+                  static final int[] COLORS={
+                      0xffed1537,
+                      0xffff7800,
+                      0xff00c6a5,
+                      0xff245bed,
+                      0xff963ade,
+                      0xffffce15,
+                      0xff079854,
+                      0xff555c68,
+                      0xff43caff,
+                      0xffeeeeee
+                  };
+
+                  final Car[] cars=new Car[COUNT];
+
+                  final float[] xs=new float[SEGMENTS+1];
+                  final float[] zs=new float[SEGMENTS+1];
+
+                  final Random random=new Random();
+
+                  final FloatBuffer vertices=
+                      ByteBuffer.allocateDirect(4*3*150000)
+                      .order(ByteOrder.nativeOrder())
+                      .asFloatBuffer();
+
+                  final FloatBuffer colors=
+                      ByteBuffer.allocateDirect(4*4*150000)
+                      .order(ByteOrder.nativeOrder())
+                      .asFloatBuffer();
+
+                  volatile int mode=0;
+
+                  volatile int team=0;
+                  volatile int track=0;
+                  volatile int requested=-1;
+                  volatile int totalLaps=3;
+
+                  volatile int position=20;
+                  volatile int lap=1;
+
+                  volatile float speed=0;
+                  volatile float distance=0;
+                  volatile float lane=0;
+                  volatile float time=0;
+                  volatile float countdown=3;
+
+                  volatile float energy=100;
+                  volatile float tyres=100;
+
+                  volatile boolean gas=false;
+                  volatile boolean brake=false;
+                  volatile boolean left=false;
+                  volatile boolean right=false;
+                  volatile boolean boost=false;
+
+                  volatile boolean cockpit=false;
+
+                  float length=2000;
+                  float step=5;
+
+                  long previous;
+
+                  Game() {
+
+                      for(int i=0;i<COUNT;i++) {
+                          cars[i]=new Car();
+                      }
+
+                      generateTrack(0);
+                      resetCars();
+                  }
+
+                  float clamp(float v,float min,float max) {
+                      return Math.max(min,Math.min(max,v));
+                  }
+
+                  void clearInput() {
+                      gas=false;
+                      brake=false;
+                      left=false;
+                      right=false;
+                      boost=false;
+                  }
+
+                  void resetCars() {
+
+                      for(int i=0;i<COUNT;i++) {
+
+                          Car car=cars[i];
+
+                          car.distance=i*7.2f;
+                          car.speed=0;
+
+                          car.lane=i%2==0 ? -3.2f : 3.2f;
+
+                          car.maximum=57+random.nextFloat()*21;
+
+                          car.color=COLORS[(i/2+team)%10];
+                      }
+                  }
+
+                  void start(int id) {
+
+                      track=id;
+
+                      generateTrack(id);
+                      resetCars();
+                      clearInput();
+
+                      speed=0;
+                      distance=0;
+                      lane=-3.2f;
+
+                      position=20;
+                      lap=1;
+
+                      countdown=3;
+                      time=0;
+
+                      tyres=100;
+                      energy=100;
+
+                      mode=1;
+                  }
+
+                  void generateTrack(int id) {
+
+                      float[] px=new float[SEGMENTS+1];
+                      float[] pz=new float[SEGMENTS+1];
+                      float[] pd=new float[SEGMENTS+1];
+
+                      for(int i=0;i<=SEGMENTS;i++) {
+
+                          double t=Math.PI*2*i/SEGMENTS;
+
+                          double x;
+                          double z;
+
+                          if(id==0) {
+
+                              x=310*Math.cos(t)
+                                  +65*Math.cos(2*t);
+
+                              z=225*Math.sin(t)
+                                  +34*Math.sin(3*t);
+
+                          } else if(id==1) {
+
+                              x=390*Math.cos(t)
+                                  +40*Math.cos(3*t);
+
+                              z=195*Math.sin(t)
+                                  +32*Math.sin(2*t);
+
+                          } else {
+
+                              x=275*Math.cos(t)
+                                  +27*Math.cos(4*t);
+
+                              z=285*Math.sin(t)
+                                  +28*Math.sin(3*t);
+                          }
+
+                          px[i]=(float)x;
+                          pz[i]=(float)z;
+
+                          if(i>0) {
+
+                              float dx=px[i]-px[i-1];
+                              float dz=pz[i]-pz[i-1];
+
+                              pd[i]=pd[i-1]+
+                                  (float)Math.sqrt(dx*dx+dz*dz);
+                          }
+                      }
+
+                      length=pd[SEGMENTS];
+                      step=length/SEGMENTS;
+
+                      int j=0;
+
+                      for(int i=0;i<=SEGMENTS;i++) {
+
+                          float target=i*step;
+
+                          while(j<SEGMENTS-1 &&
+                                pd[j+1]<target) {
+                              j++;
+                          }
+
+                          float f=(target-pd[j])/
+                              (pd[j+1]-pd[j]);
+
+                          xs[i]=px[j]+
+                              (px[j+1]-px[j])*f;
+
+                          zs[i]=pz[j]+
+                              (pz[j+1]-pz[j])*f;
+                      }
+
+                      xs[SEGMENTS]=xs[0];
+                      zs[SEGMENTS]=zs[0];
+                  }
+
+                  Point point(float distance) {
+
+                      float d=((distance%length)+length)%length;
+
+                      float index=d/step;
+
+                      int i=Math.min(
+                          SEGMENTS-1,
+                          (int)index
+                      );
+
+                      float f=index-i;
+
+                      Point p=new Point();
+
+                      p.x=xs[i]+(xs[i+1]-xs[i])*f;
+                      p.z=zs[i]+(zs[i+1]-zs[i])*f;
+
+                      int a=(i+SEGMENTS-1)%SEGMENTS;
+                      int b=(i+1)%SEGMENTS;
+
+                      p.dx=xs[b]-xs[a];
+                      p.dz=zs[b]-zs[a];
+
+                      float size=(float)Math.sqrt(
+                          p.dx*p.dx+p.dz*p.dz
+                      );
+
+                      size=Math.max(size,0.001f);
+
+                      p.dx/=size;
+                      p.dz/=size;
+
+                      p.rx=-p.dz;
+                      p.rz=p.dx;
+
+                      return p;
+                  }
+
+                  void update(float dt) {
+
+                      if(mode!=1) return;
+
+                      if(countdown>0) {
+                          countdown-=dt;
+                          return;
+                      }
+
+                      time+=dt;
+
+                      if(gas) {
+
+                          speed+=21f*
+                              (1-speed/150f)*dt;
+
+                      } else {
+
+                          speed-=5f*dt;
+                      }
+
+                      if(brake) {
+
+                          speed-=44f*dt;
+
+                          energy=Math.min(
+                              100,
+                              energy+10f*dt
+                          );
+                      }
+
+                      if(boost && gas && energy>0) {
+
+                          speed+=12f*dt;
+
+                          energy=Math.max(
+                              0,
+                              energy-17f*dt
+                          );
+                      }
+
+                      float maxSpeed=
+                          boost && energy>0
+                          ? 102f
+                          : 94f;
+
+                      speed=clamp(speed,0,maxSpeed);
+
+                      float steering=0;
+
+                      if(left) steering--;
+                      if(right) steering++;
+
+                      float grip=0.65f+tyres*0.0035f;
+
+                      lane+=steering*dt*
+                          (5+speed*0.095f)*
+                          Math.min(1,speed/6f)*
+                          grip;
+
+                      Point current=point(distance);
+                      Point ahead=point(distance+20);
+
+                      float curve=
+                          current.dx*ahead.dz-
+                          current.dz*ahead.dx;
+
+                      lane-=curve*speed*speed*
+                          0.002f*dt;
+
+                      tyres-=dt*(
+                          0.045f+
+                          Math.abs(curve)*speed*0.009f
+                      );
+
+                      tyres=Math.max(0,tyres);
+
+                      if(Math.abs(lane)>8.2f) {
+
+                          speed=Math.max(
+                              0,
+                              speed-32f*dt
+                          );
+                      }
+
+                      if(Math.abs(lane)>10.3f) {
+
+                          lane=clamp(
+                              lane,-10.3f,10.3f
+                          );
+
+                          speed*=0.66f;
+                      }
+
+                      distance+=speed*dt;
+
+                      cars[0].distance=distance;
+                      cars[0].lane=lane;
+                      cars[0].speed=speed;
+
+                      int place=1;
+
+                      for(int i=1;i<COUNT;i++) {
+
+                          Car bot=cars[i];
+
+                          Point a=point(bot.distance);
+                          Point b=point(bot.distance+28);
+
+                          float turn=Math.abs(
+                              a.dx*b.dz-a.dz*b.dx
+                          );
+
+                          float target=bot.maximum*
+                              (1-Math.min(
+                                  0.46f,
+                                  turn*0.7f
+                              ));
+
+                          for(int j=0;j<COUNT;j++) {
+
+                              if(i==j) continue;
+
+                              Car other=cars[j];
+
+                              float gap=
+                                  other.distance-bot.distance;
+
+                              if(gap>0 && gap<9 &&
+                                 Math.abs(other.lane-bot.lane)<2.4f) {
+
+                                  target=Math.min(
+                                      target,
+                                      Math.max(
+                                          0,
+                                          other.speed-1
+                                      )
+                                  );
+
+                                  float direction=
+                                      bot.lane>0 ? -1 : 1;
+
+                                  bot.lane+=direction*dt*3;
+                  
